@@ -31,6 +31,7 @@
         <div class="card-header">
           <h3 class="card-title">{{ t('orders.allOrders') }} ({{ orders.length }})</h3>
         </div>
+
         <div class="table-container">
           <table class="orders-table">
             <thead>
@@ -74,6 +75,7 @@
           </table>
         </div>
       </div>
+
     </div>
   </div>
 </template>
@@ -153,7 +155,9 @@ export default {
       })
     }
 
-    onMounted(loadOrders)
+    onMounted(() => {
+      loadOrders()
+    })
 
     return {
       t,
@@ -276,4 +280,5 @@ export default {
   font-size: 0.813rem;
   color: #64748b;
 }
+
 </style>
