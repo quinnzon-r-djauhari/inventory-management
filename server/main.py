@@ -2,9 +2,48 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from typing import List, Optional
 from pydantic import BaseModel
+from datetime import datetime, timedelta
 from mock_data import inventory_items, orders, demand_forecasts, backlog_items, spending_summary, monthly_spending, category_spending, recent_transactions, purchase_orders
 
 app = FastAPI(title="Factory Inventory Management System")
+
+# Per-category delivery lead times (in days)
+CATEGORY_LEAD_TIMES = {
+    "sensors": 10,
+    "circuit boards": 14,
+    "actuators": 12,
+    "controllers": 14,
+    "power supplies": 10,
+}
+DEFAULT_LEAD_TIME = 7
+
+# In-memory store for submitted restocking orders
+restocking_orders = []
+restocking_order_counter = 1
+
+def get_unit_cost_for_sku(sku: str) -> Optional[float]:
+    """Get unit price for a SKU from the most recent order containing it."""
+    matches = []
+    for order in orders:
+        for item in order.get('items', []):
+            if item.get('sku') == sku:
+                matches.append((order.get('order_date', ''), item.get('unit_price', 0)))
+    if matches:
+        matches.sort(key=lambda x: x[0], reverse=True)
+        return matches[0][1]
+    return None
+
+def get_category_for_sku(sku: str) -> Optional[str]:
+    """Get category for a SKU from inventory."""
+    item = next((inv for inv in inventory_items if inv.get('sku') == sku), None)
+    return item.get('category', '').lower() if item else None
+
+def get_lead_time_for_sku(sku: str) -> int:
+    """Get delivery lead time in days based on the SKU's inventory category."""
+    category = get_category_for_sku(sku)
+    if category:
+        return CATEGORY_LEAD_TIMES.get(category, DEFAULT_LEAD_TIME)
+    return DEFAULT_LEAD_TIME
 
 # Quarter mapping for date filtering
 QUARTER_MAP = {
@@ -89,6 +128,27 @@ class DemandForecast(BaseModel):
     forecasted_demand: int
     trend: str
     period: str
+    unit_cost: Optional[float] = None
+    lead_time_days: Optional[int] = None
+
+class RestockingOrderItem(BaseModel):
+    sku: str
+    name: str
+    quantity: int
+    unit_cost: float
+
+class RestockingOrderRequest(BaseModel):
+    items: List[RestockingOrderItem]
+
+class RestockingOrder(BaseModel):
+    id: str
+    order_number: str
+    items: List[dict]
+    status: str
+    order_date: str
+    expected_delivery: str
+    total_value: float
+    lead_time_days: int
 
 class BacklogItem(BaseModel):
     id: str
@@ -163,8 +223,51 @@ def get_order(order_id: str):
 
 @app.get("/api/demand", response_model=List[DemandForecast])
 def get_demand_forecasts():
-    """Get demand forecasts"""
-    return demand_forecasts
+    """Get demand forecasts enriched with unit cost and lead time per SKU"""
+    enriched = []
+    for forecast in demand_forecasts:
+        forecast_dict = dict(forecast)
+        sku = forecast_dict.get('item_sku', '')
+        # Use unit_cost from the forecast data; fall back to most recent order price
+        if forecast_dict.get('unit_cost') is None:
+            forecast_dict['unit_cost'] = get_unit_cost_for_sku(sku)
+        forecast_dict['lead_time_days'] = get_lead_time_for_sku(sku)
+        enriched.append(forecast_dict)
+    return enriched
+
+@app.post("/api/restocking/submit", response_model=RestockingOrder)
+def submit_restocking_order(request: RestockingOrderRequest):
+    """Submit a restocking order from the restocking planner"""
+    global restocking_order_counter
+    now = datetime.utcnow()
+    items = [item.model_dump() for item in request.items]
+    total_value = sum(item['quantity'] * item['unit_cost'] for item in items)
+
+    # Use the longest lead time among selected items
+    lead_time = max(
+        (get_lead_time_for_sku(item['sku']) for item in items),
+        default=DEFAULT_LEAD_TIME
+    )
+    expected_delivery = now + timedelta(days=lead_time)
+
+    order = {
+        "id": f"rst-{restocking_order_counter}",
+        "order_number": f"RST-{now.year}-{restocking_order_counter:04d}",
+        "items": items,
+        "status": "Submitted",
+        "order_date": now.isoformat(),
+        "expected_delivery": expected_delivery.isoformat(),
+        "total_value": round(total_value, 2),
+        "lead_time_days": lead_time,
+    }
+    restocking_orders.append(order)
+    restocking_order_counter += 1
+    return order
+
+@app.get("/api/restocking/orders", response_model=List[RestockingOrder])
+def get_restocking_orders():
+    """Get all submitted restocking orders"""
+    return restocking_orders
 
 @app.get("/api/backlog", response_model=List[BacklogItem])
 def get_backlog():
